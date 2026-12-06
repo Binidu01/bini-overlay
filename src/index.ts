@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   HtmlTagDescriptor,
@@ -37,6 +38,13 @@ const FONT_PACKAGES = {
   inter: '@fontsource-variable/inter',
   geist: '@fontsource-variable/geist',
 } as const;
+
+/** Same list the router uses: a dotted path ending in one of these is a file, anything else is a page route. */
+const ASSET_EXTS = new Set([
+  '.js', '.mjs', '.cjs', '.css', '.scss', '.sass', '.less', '.styl', '.map', '.json', '.txt', '.xml', '.webmanifest',
+  '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.avif', '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.pdf', '.wasm', '.mp4', '.webm', '.mp3',
+]);
 
 const BINI_PATH = [
   'M8.04688 29.9219V24.8047C9.1276 25.4948 10.2734 25.8398 11.4844 25.8398C12.5651 25.8398',
@@ -122,7 +130,22 @@ const ICONS = {
 
 const json = (value: unknown): string => JSON.stringify(value);
 
-const apiBaseOf = (config: ResolvedConfig): string => config.base.replace(/\/$/, '');
+/**
+ * Vite `base` as a path prefix without a trailing slash ('' for root). Relative bases ('./', used by Tauri
+ * builds) and absolute URLs are reduced to what the dev server actually serves.
+ */
+function apiBaseOf(config: Pick<ResolvedConfig, 'base'>): string {
+  let base = config.base || '/';
+  if (/^https?:\/\//i.test(base)) {
+    try {
+      base = new URL(base).pathname;
+    } catch {
+      base = '/';
+    }
+  }
+  if (!base.startsWith('/')) return '';
+  return base.replace(/\/+$/, '');
+}
 
 /**
  * Externally served modules are NOT transformed by Vite, so `import.meta.hot` is undefined in them.
@@ -150,11 +173,29 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+/**
+ * URL prefixes a dev route can be reached under. Middlewares added in `configureServer` run before Vite's own
+ * base middleware, so requests still carry the base here ("/app/__bini_x"). The unprefixed form is kept for
+ * setups where the base is already stripped.
+ */
+const routePrefixes = (server: ViteDevServer): string[] => {
+  const apiBase = apiBaseOf(server.config);
+  return apiBase ? [apiBase, ''] : [''];
+};
+
+type Connect = ViteDevServer['middlewares'];
+type Handler = Parameters<Connect['use']>[1];
+
+/** Mounts a handler on a route under every prefix the browser may use. */
+function mount(server: ViteDevServer, route: string, handler: Handler): void {
+  for (const prefix of routePrefixes(server)) server.middlewares.use(prefix + route, handler);
+}
+
 type EndpointHandler = (req: IncomingMessage, res: ServerResponse, url: URL) => void | Promise<void>;
 
 /** Same-origin guarded dev endpoint with uniform error handling. */
 function useEndpoint(server: ViteDevServer, route: string, handler: EndpointHandler): void {
-  server.middlewares.use(route, async (req: IncomingMessage, res: ServerResponse) => {
+  mount(server, route, async (req: IncomingMessage, res: ServerResponse) => {
     if (!isSameOrigin(req)) {
       sendJson(res, 403, { error: 'Forbidden: cross-origin request' });
       return;
@@ -181,7 +222,7 @@ function registerStaticAsset(
   kind: AssetKind,
   body: string | (() => string),
 ): void {
-  server.middlewares.use(route, (req: IncomingMessage, res: ServerResponse) => {
+  mount(server, route, (req: IncomingMessage, res: ServerResponse) => {
     if (!isSameOrigin(req)) {
       res.statusCode = 403;
       res.end('Forbidden');
@@ -212,6 +253,76 @@ function resolveProjectFile(root: string, input: string): string | null {
   return null;
 }
 
+// ─── Loading packages the way the project would ────────────────────────────
+// bini-router, launch-editor, shiki and trace-mapping are resolved from the project root first, so they work under
+// pnpm's strict layout (and as optional peers) without the overlay having to depend on them directly.
+
+function pickExportEntry(exp: unknown): string | null {
+  if (typeof exp === 'string') return exp;
+  if (Array.isArray(exp)) {
+    for (const item of exp) {
+      const hit = pickExportEntry(item);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (exp && typeof exp === 'object') {
+    const obj = exp as Record<string, unknown>;
+    for (const key of ['import', 'node', 'default']) {
+      if (key in obj) {
+        const hit = pickExportEntry(obj[key]);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveFromProject(root: string, name: string): string | null {
+  try {
+    return createRequire(path.join(root, 'package.json')).resolve(name);
+  } catch {
+    /* ESM-only package, or not installed: read its package.json below */
+  }
+
+  let dir = root;
+  for (;;) {
+    const pkgFile = path.join(dir, 'node_modules', ...name.split('/'), 'package.json');
+    if (fs.existsSync(pkgFile)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8')) as { exports?: unknown; module?: string; main?: string };
+        const rootExport =
+          pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports) && '.' in (pkg.exports as object)
+            ? (pkg.exports as Record<string, unknown>)['.']
+            : pkg.exports;
+        const entry = pickExportEntry(rootExport) ?? pkg.module ?? pkg.main ?? 'index.js';
+        return path.join(path.dirname(pkgFile), entry);
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+async function importFromProject<T = any>(root: string, name: string): Promise<T | null> {
+  const resolved = resolveFromProject(root, name);
+  if (resolved) {
+    try {
+      return (await import(pathToFileURL(resolved).href)) as T;
+    } catch {
+      /* fall through to a bare import */
+    }
+  }
+  try {
+    return (await import(name)) as T;
+  } catch {
+    return null;
+  }
+}
+
 // ─── Fonts ─────────────────────────────────────────────────────────────────
 
 function findFontCss(pkg: string, root: string): string | null {
@@ -238,7 +349,7 @@ function fontPlugin(): Plugin {
 
     configResolved(config) {
       apiBase = apiBaseOf(config);
-      const base = config.base.endsWith('/') ? config.base : `${config.base}/`;
+      const base = `${apiBase}/`;
       for (const [key, pkg] of Object.entries(FONT_PACKAGES)) {
         const cssPath = findFontCss(pkg, config.root);
         if (!cssPath) continue;
@@ -258,7 +369,7 @@ function fontPlugin(): Plugin {
     configureServer(server) {
       registerStaticAsset(server, FONT_CSS_PATH, 'css', () => combinedCss);
 
-      server.middlewares.use(FONT_FILE_PREFIX, (req: IncomingMessage, res: ServerResponse) => {
+      mount(server, FONT_FILE_PREFIX, (req: IncomingMessage, res: ServerResponse) => {
         const match = /^\/([a-z]+)\/([\w.-]+\.(?:woff2|woff))$/i.exec((req.url ?? '').split('?')[0] ?? '');
         const font = match?.[1] ? fonts.get(match[1]) : undefined;
         const file = font && match?.[2] ? path.join(font.dir, match[2]) : null;
@@ -314,8 +425,52 @@ function readLines(file: string): string[] {
   return lines;
 }
 
+// Syntax highlighting runs in the dev server with the project's own `shiki` (optional), so it works offline and
+// needs no browser-side bundling. Without it the browser falls back to a CDN copy, then to plain text.
+interface ShikiLike {
+  codeToHtml(code: string, options: { lang: string; theme: string }): Promise<string>;
+}
+
+const HIGHLIGHT_THEMES = new Set(['dark-plus', 'light-plus']);
+const HIGHLIGHT_CACHE_MAX = 500;
+const highlightCache = new Map<string, string | null>();
+let shikiPromise: Promise<ShikiLike | null> | undefined;
+
+const LANG_BY_EXT: Record<string, string> = {
+  tsx: 'tsx', ts: 'typescript', mts: 'typescript', cts: 'typescript', jsx: 'jsx',
+  js: 'javascript', mjs: 'javascript', cjs: 'javascript', json: 'json', css: 'css', html: 'html', mdx: 'mdx', md: 'markdown',
+};
+
+const langOf = (file: string): string => LANG_BY_EXT[path.extname(file).slice(1).toLowerCase()] ?? 'javascript';
+
+function loadShiki(root: string): Promise<ShikiLike | null> {
+  shikiPromise ??= importFromProject<ShikiLike>(root, 'shiki').then((mod) =>
+    mod && typeof mod.codeToHtml === 'function' ? mod : null,
+  );
+  return shikiPromise;
+}
+
+async function highlightLine(shiki: ShikiLike, code: string, lang: string, theme: string): Promise<string | null> {
+  const text = code.replace(/\r$/, '');
+  const key = `${lang}\0${theme}\0${text}`;
+  if (highlightCache.has(key)) return highlightCache.get(key) ?? null;
+
+  let html: string | null = null;
+  try {
+    html = await shiki.codeToHtml(text, { lang, theme });
+  } catch {
+    html = null;
+  }
+  if (highlightCache.size >= HIGHLIGHT_CACHE_MAX) {
+    const oldest = highlightCache.keys().next().value;
+    if (oldest !== undefined) highlightCache.delete(oldest);
+  }
+  highlightCache.set(key, html);
+  return html;
+}
+
 function registerCodeContext(server: ViteDevServer, root: string): void {
-  useEndpoint(server, '/__bini_code_context', (_req, res, url) => {
+  useEndpoint(server, '/__bini_code_context', async (_req, res, url) => {
     const file = url.searchParams.get('file');
     const line = Number.parseInt(url.searchParams.get('line') ?? '', 10);
     if (!file || !Number.isFinite(line) || line < 1) {
@@ -332,11 +487,22 @@ function registerCodeContext(server: ViteDevServer, root: string): void {
     const lines = readLines(resolved);
     const start = Math.max(0, line - 3);
     const end = Math.min(lines.length, line + 2);
-    sendJson(res, 200, {
-      lines: lines
-        .slice(start, end)
-        .map((text, i) => `${start + i + 1 === line ? '>>> ' : '    '}${start + i + 1}: ${text}`),
-    });
+    const slice = lines.slice(start, end);
+    const decorated = slice.map((text, i) => `${start + i + 1 === line ? '>>> ' : '    '}${start + i + 1}: ${text}`);
+
+    // `theme` asks for per-line highlighted HTML (same order as `lines`). Absent when shiki is not installed.
+    const theme = url.searchParams.get('theme');
+    if (theme && HIGHLIGHT_THEMES.has(theme)) {
+      const shiki = await loadShiki(root);
+      if (shiki) {
+        const lang = langOf(resolved);
+        const html = await Promise.all(slice.map((text) => highlightLine(shiki, text, lang, theme)));
+        sendJson(res, 200, { lines: decorated, html });
+        return;
+      }
+    }
+
+    sendJson(res, 200, { lines: decorated });
   });
 }
 
@@ -360,10 +526,10 @@ function registerSourcemap(server: ViteDevServer, root: string): void {
       return;
     }
 
-    const base = server.config.base;
+    const apiBase = apiBaseOf(server.config);
     const rooted = file.startsWith('/') ? file : `/${file}`;
     const candidates = [rooted];
-    if (base !== '/' && !file.startsWith(base)) candidates.push(base.replace(/\/$/, '') + rooted);
+    if (apiBase && !file.startsWith(apiBase)) candidates.push(apiBase + rooted);
 
     const graph = server.environments.client.moduleGraph;
     let mod = null;
@@ -386,7 +552,7 @@ function registerSourcemap(server: ViteDevServer, root: string): void {
     }
 
     if (trace === undefined) {
-      trace = (await import('@jridgewell/trace-mapping').catch(() => null)) as TraceMapping | null;
+      trace = await importFromProject<TraceMapping>(root, '@jridgewell/trace-mapping');
     }
     if (!trace) {
       sendJson(res, 503, { error: 'trace-mapping unavailable' });
@@ -428,12 +594,11 @@ type LaunchEditor = (file: string, onError?: (fileName: string, message: string 
 
 let launchEditorPromise: Promise<LaunchEditor | null> | undefined;
 
-function loadLaunchEditor(): Promise<LaunchEditor | null> {
-  if (!launchEditorPromise) {
-    launchEditorPromise = import('launch-editor')
-      .then((m: any) => (m.default ?? m) as LaunchEditor)
-      .catch(() => null);
-  }
+function loadLaunchEditor(root: string): Promise<LaunchEditor | null> {
+  launchEditorPromise ??= importFromProject<any>(root, 'launch-editor').then((mod) => {
+    const fn = mod?.default ?? mod;
+    return typeof fn === 'function' ? (fn as LaunchEditor) : typeof fn?.default === 'function' ? (fn.default as LaunchEditor) : null;
+  });
   return launchEditorPromise;
 }
 
@@ -451,7 +616,7 @@ function registerOpenEditor(server: ViteDevServer, root: string): void {
       return;
     }
 
-    const editor = await loadLaunchEditor();
+    const editor = await loadLaunchEditor(root);
     if (!editor) {
       sendJson(res, 503, { error: 'launch-editor is not installed', hint: 'Run: npm i launch-editor' });
       return;
@@ -468,22 +633,22 @@ function registerOpenEditor(server: ViteDevServer, root: string): void {
   });
 }
 
-/** Slot/intercept data added by newer bini-router versions; absent on older ones. */
-interface RouteExtras {
-  parallel?: Array<{ slotName: string; filePath: string }>;
-  intercepts?: Array<{ from: string; level: 'same' | 'up' | 'root'; filePath: string; slotName: string | null }>;
-}
+type RouterModule = typeof import('bini-router');
 
 function registerRoutes(server: ViteDevServer, root: string): void {
   const appDir = path.join(root, 'src/app');
-  const base = server.config.base.replace(/\/$/, '');
+  const base = apiBaseOf(server.config);
 
   const MANIFEST_TTL_MS = 200;
-  let routerModule: Promise<typeof import('bini-router')> | undefined;
+  let routerModule: Promise<RouterModule> | undefined;
   let manifest: RouteManifest | null = null;
   let manifestTime = 0;
 
-  const loadRouter = () => (routerModule ??= import('bini-router'));
+  const loadRouter = (): Promise<RouterModule> =>
+    (routerModule ??= importFromProject<RouterModule>(root, 'bini-router').then((mod) => {
+      if (!mod) throw new Error('bini-router is not installed');
+      return mod;
+    }));
   loadRouter().catch(() => undefined);
 
   async function currentManifest(): Promise<RouteManifest> {
@@ -501,6 +666,9 @@ function registerRoutes(server: ViteDevServer, root: string): void {
     if (p.length > 1) p = p.replace(/\/+$/, '');
     return p || '/';
   }
+
+  const segmentKind = (name: string): 'dynamic' | 'catch-all' | 'optional-catch-all' | 'static' =>
+    name.startsWith(':') ? 'dynamic' : name === '*' ? 'catch-all' : name === '**' ? 'optional-catch-all' : 'static';
 
   useEndpoint(server, '/__bini_route_match', async (_req, res, url) => {
     const pathname = normalizePath(url.searchParams.get('path') ?? '/');
@@ -526,15 +694,11 @@ function registerRoutes(server: ViteDevServer, root: string): void {
       return;
     }
 
-    const meta = routes.metadata[result.routePath] as (RouteManifestEntry & RouteExtras) | undefined;
+    const meta: RouteManifestEntry | undefined = routes.metadata[result.routePath];
     const segments = result.routePath
       .split('/')
       .filter(Boolean)
-      .map((name, depth) => ({
-        name,
-        depth,
-        kind: name.startsWith(':') ? 'dynamic' : name === '*' ? 'catch-all' : 'static',
-      }));
+      .map((name, depth) => ({ name, depth, kind: segmentKind(name) }));
 
     sendJson(res, 200, {
       path: result.routePath,
@@ -1331,7 +1495,7 @@ function badgeScript(apiBase: string): string {
 
     segments.forEach((segment, index) => {
       const chips = [];
-      if (segment.kind === 'dynamic' || segment.kind === 'catch-all') chips.push(segment.kind);
+      if (segment.kind === 'dynamic' || segment.kind === 'catch-all' || segment.kind === 'optional-catch-all') chips.push(segment.kind);
       if (index === segments.length - 1 && !isRoot) chips.push(pageChip, ...slotChips);
       html += rowHtml(segment.name, segment.depth != null ? segment.depth : index, chips);
     });
@@ -1511,7 +1675,7 @@ const OVERLAY_CSS = `
 #__bini_error_content::-webkit-scrollbar-thumb:hover { background: var(--bini-scroll-thumb-hover); }
 .bini-code-scroll::-webkit-scrollbar-track, .bini-component-scroll::-webkit-scrollbar-track { background: var(--bini-scroll-track); }
 .bini-code-scroll::-webkit-scrollbar-thumb, .bini-component-scroll::-webkit-scrollbar-thumb { background: var(--bini-scroll-thumb); border-radius: 5px; }
-.bini-code-scroll::-webkit-scrollbar-thumb:hover { background: var(--bini-scroll-thumb-hover); }
+.bini-code-scroll::-webkit-scrollbar-thumb:hover, .bini-component-scroll::-webkit-scrollbar-thumb:hover { background: var(--bini-scroll-thumb-hover); }
 .bini-code-scroll, .bini-component-scroll { scrollbar-width: thin; scrollbar-color: var(--bini-scroll-thumb) var(--bini-scroll-track); }
 
 /* Layout */
@@ -1678,6 +1842,16 @@ const OVERLAY_CSS = `
 .bini-code-mark, .bini-code-num, .bini-code-sep, .bini-code-text {
   font-family: var(--bini-font-mono); font-size: 12px; line-height: 1.55;
 }
+/* One font for the whole frame. Shiki and the plain fallback wrap each line in <pre><code>, and browsers give
+   those elements their own default monospace, so the code text would not match the line numbers. */
+.bini-code-text pre,
+.bini-code-text code,
+.bini-code-text span {
+  font-family: var(--bini-font-mono) !important;
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+}
+.bini-code-text pre { white-space: pre !important; tab-size: 2; }
 .bini-code-mark { flex-shrink: 0; min-width: 30px; padding: 0 6px 0 14px; color: transparent; font-weight: 700; text-align: right; user-select: none; }
 .bini-code-line.is-err .bini-code-mark { color: var(--bini-err-mark); }
 .bini-code-num { flex-shrink: 0; min-width: 22px; padding: 0 10px 0 0; color: var(--bini-text-dim); text-align: right; user-select: none; }
@@ -1816,6 +1990,7 @@ function overlayScript(apiBase: string): string {
   let overlayRoot = null;
   let shiki = null;
   let shikiLoad = null;
+  let serverHighlight = true;
   let fwOpen = {};
   const feedback = {};
 
@@ -1914,6 +2089,17 @@ function overlayScript(apiBase: string): string {
     return { user: user.slice(0, 10), framework: framework.slice(0, 20) };
   }
 
+  /** First application frame of a stack (not node_modules, not the framework). Works for browser URLs and server paths. */
+  function pickStackLocation(stack) {
+    for (const frame of parseStack(stack).user) {
+      const url = frame.rawUrl;
+      if (!url || /node_modules[\/\\]/.test(url)) continue;
+      if (!/\.(tsx?|jsx?|mjs|cjs|mdx?)$/.test(url)) continue;
+      return { file: url, line: parseInt(frame.line, 10), column: parseInt(frame.column, 10) };
+    }
+    return null;
+  }
+
   async function resolveSourcePosition(url, line, column) {
     if (!isSourcemappable(url)) return null;
     try {
@@ -1934,15 +2120,21 @@ function overlayScript(apiBase: string): string {
       : frame;
   }));
 
-  async function fetchCodeLines(file, line) {
+  /** Source lines around an error. With a theme, the dev server also returns per-line highlighted HTML (when shiki is installed). */
+  async function fetchCodeContext(file, line, theme) {
     try {
-      const res = await fetch(API_BASE + '/__bini_code_context?file=' + encodeURIComponent(file) + '&line=' + line);
-      if (res.ok) return (await res.json()).lines || [];
+      const res = await fetch(API_BASE + '/__bini_code_context?file=' + encodeURIComponent(file) + '&line=' + line +
+        (theme ? '&theme=' + encodeURIComponent(theme) : ''));
+      if (res.ok) {
+        const data = await res.json();
+        return { ok: true, lines: data.lines || [], html: data.html || null };
+      }
     } catch (_e) {}
-    return [];
+    return { ok: false, lines: [], html: null };
   }
 
-  // ── Syntax highlighting (optional, loaded lazily) ──
+  // ── Syntax highlighting ──
+  // 1. shiki in the dev server (offline, no browser bundling)  2. shiki from a CDN  3. plain text
   function loadShiki() {
     if (!shikiLoad) {
       shikiLoad = import(/* @vite-ignore */ 'https://esm.sh/shiki@1')
@@ -1954,10 +2146,21 @@ function overlayScript(apiBase: string): string {
 
   async function prepareHighlights(err) {
     if (!err.codeLines || !err.codeLines.length) return;
+    const theme = shikiTheme();
+
+    if (serverHighlight && err.file && err.line) {
+      const context = await fetchCodeContext(err.file, err.line, theme);
+      if (context.html) {
+        if (context.html.length === err.codeLines.length) err.highlightedLines = context.html;
+        return;
+      }
+      // The server answered without highlighted HTML: shiki is not installed in the project.
+      if (context.ok) serverHighlight = false;
+    }
+
     await loadShiki();
     if (!shiki) return;
     const lang = err.fileLang || 'javascript';
-    const theme = shikiTheme();
     err.highlightedLines = await Promise.all(err.codeLines.map((line) =>
       shiki.codeToHtml(parseCodeLine(line).code, { lang, theme }).catch(() => null)));
   }
@@ -1965,6 +2168,7 @@ function overlayScript(apiBase: string): string {
   // ── Rendering ──
   function errorTypeOf(err) {
     const message = err.originalMessage || err.message || '';
+    if (err._ssr) return 'SSR Error';
     if (err._type === 'runtime') return 'Runtime Error';
     if (err.name === 'Unhandled Rejection') return 'Unhandled Rejection';
     if (/SyntaxError|PARSE_ERROR|Unexpected token|Expected/i.test(message)) return 'Parse Error';
@@ -2020,7 +2224,7 @@ function overlayScript(apiBase: string): string {
     lines.forEach((raw, index) => {
       const line = parseCodeLine(raw);
       const highlighted = err.highlightedLines && err.highlightedLines[index];
-      const codeHtml = highlighted || '<pre style="margin:0;font-family:var(--bini-font-mono);"><code>' + escapeHtml(line.code) + '</code></pre>';
+      const codeHtml = highlighted || '<pre style="margin:0;"><code>' + escapeHtml(line.code) + '</code></pre>';
 
       html += '<div class="bini-code-line' + (line.isErr ? ' is-err' : '') + '">' +
         '<span class="bini-code-mark">' + (line.isErr ? '&gt;' : '') + '</span>' +
@@ -2264,20 +2468,36 @@ function overlayScript(apiBase: string): string {
     updateBadge();
   }
 
-  async function ingest(err, stack, useStackLocation) {
+  /**
+   * Normalizes an error and shows it.
+   * useStackLocation: take the file / line / column from the first application frame when none is given.
+   * mapPosition: the given file / line / column point into transformed browser code, so map them to the source.
+   * Locations that already point into the source (build errors, server render errors) are never remapped.
+   */
+  async function ingest(err, stack, useStackLocation, mapPosition) {
     if (useStackLocation && !err.file) {
-      const match = LOCATION.exec(stack || '');
-      if (match) {
-        err.file = match[1];
-        err.line = parseInt(match[2], 10);
+      const loc = pickStackLocation(stack);
+      if (loc) {
+        const mapped = err._ssr ? null : await resolveSourcePosition(loc.file, loc.line, loc.column);
+        err.file = mapped ? mapped.file : loc.file;
+        err.line = mapped ? mapped.line : loc.line;
+        err.column = mapped ? mapped.column : loc.column;
+      }
+    } else if (mapPosition && err.file && err.line) {
+      const mapped = await resolveSourcePosition(normalizeFrameUrl(err.file), err.line, err.column || 0);
+      if (mapped) {
+        err.file = mapped.file;
+        err.line = mapped.line;
+        err.column = mapped.column;
       }
     }
-    if (err.file) err.fileLang = langFromFile(err.file);
-    if (err.file && err.line) err.codeLines = await fetchCodeLines(err.file, err.line);
 
-    // Map the stack back to original sources before showing it.
+    if (err.file) err.fileLang = langFromFile(err.file);
+    if (err.file && err.line) err.codeLines = (await fetchCodeContext(err.file, err.line, null)).lines;
+
+    // Map the stack back to original sources before showing it (server stacks are already source-mapped).
     const parsed = parseStack(stack);
-    if (parsed.user.length || parsed.framework.length) {
+    if (!err._ssr && (parsed.user.length || parsed.framework.length)) {
       try {
         const [user, framework] = await Promise.all([resolveStackFrames(parsed.user), resolveStackFrames(parsed.framework)]);
         err.stack = user.concat(framework)
@@ -2288,39 +2508,47 @@ function overlayScript(apiBase: string): string {
     addError(err);
   }
 
-  const fileFromMessage = (message, stack) => {
+  const fileFromMessage = (message) => {
     const moduleMatch = /module ['"]([^'"]+)['"]/.exec(message || '');
-    if (moduleMatch) return { file: moduleMatch[1], line: 1 };
-    const match = /([^\s(]+\.(?:tsx?|jsx?|js|ts)):(\d+):(\d+)/.exec(stack || '');
-    return match ? { file: match[1], line: parseInt(match[2], 10) } : { file: '', line: null };
+    return moduleMatch ? { file: moduleMatch[1], line: 1 } : { file: '', line: null };
   };
 
-  window.addEventListener('__bini_error__', (event) => {
-    const detail = event.detail;
-    if (!detail) return;
-    const hint = fileFromMessage(detail.message, detail.stack);
-    ingest({
-      name: detail.name || 'Runtime Error',
+  // Errors reported by the router (client runtime) or by the SSR bridge (server render failed).
+  function ingestReported(detail, isSsr) {
+    const hint = detail.file ? { file: '', line: null } : fileFromMessage(detail.message);
+    return ingest({
+      name: detail.name || (isSsr ? 'SSR Error' : 'Runtime Error'),
       message: cleanErrorMessage(detail.message || 'Unknown error'),
       stack: detail.stack || '',
       componentStack: detail.componentStack || '',
       _type: detail._type || detail.type || 'runtime',
+      _ssr: isSsr,
       file: detail.file || hint.file || '',
       line: detail.line || hint.line || null,
-    }, detail.stack, true);
+      column: detail.column || null,
+    }, detail.stack, true, false);
+  }
+
+  window.addEventListener('__bini_error__', (event) => {
+    const detail = event.detail;
+    if (!detail) return;
+    // The SSR bridge stores its payload here; an event with the same message is that server error.
+    const early = window.__bini_ssr_error__;
+    ingestReported(detail, !!early && early.message === detail.message);
   });
 
   window.addEventListener('error', (event) => {
     event.preventDefault();
     const stack = (event.error && event.error.stack) || '';
-    const hint = fileFromMessage(event.message, stack);
+    const hint = event.filename ? { file: '', line: null } : fileFromMessage(event.message);
     ingest({
       name: (event.error && event.error.name) || 'Runtime Error',
       message: cleanErrorMessage(event.message),
       stack,
       file: event.filename || hint.file || '',
       line: event.lineno || hint.line || null,
-    }, stack, true);
+      column: event.colno || null,
+    }, stack, true, !!event.filename);
   });
 
   window.addEventListener('unhandledrejection', (event) => {
@@ -2328,14 +2556,14 @@ function overlayScript(apiBase: string): string {
     const reason = event.reason;
     const stack = (reason && reason.stack) || '';
     const message = (reason && reason.message) || String(reason);
-    const hint = fileFromMessage(message, stack);
+    const hint = fileFromMessage(message);
     ingest({
       name: (reason && reason.name) || 'Unhandled Rejection',
       message: cleanErrorMessage(message),
       stack,
       file: hint.file || '',
       line: hint.line || null,
-    }, stack, true);
+    }, stack, true, false);
   });
 
   // ── Vite HMR integration ──
@@ -2343,7 +2571,7 @@ function overlayScript(apiBase: string): string {
     hot.on('vite:error', (data) => {
       const e = data && data.err;
       if (!e) {
-        if (data && data.message) ingest({ name: 'Build Error', message: cleanErrorMessage(data.message), stack: data.stack || '', file: '', line: null }, data.stack, false);
+        if (data && data.message) ingest({ name: 'Build Error', message: cleanErrorMessage(data.message), stack: data.stack || '', file: '', line: null }, data.stack, false, false);
         return;
       }
 
@@ -2364,7 +2592,7 @@ function overlayScript(apiBase: string): string {
           err.line = parseInt(match[2], 10);
         }
       }
-      ingest(err, e.stack, false);
+      ingest(err, e.stack, false, false);
     });
 
     hot.on('vite:beforeUpdate', (payload) => {
@@ -2394,6 +2622,14 @@ function overlayScript(apiBase: string): string {
       hide();
       window.dispatchEvent(new CustomEvent('__bini_clear_errors__'));
     });
+  }
+
+  // ── Server render errors that fired before this module loaded ──
+  // The SSR bridge is an inline script: it fires its event after a short timeout even when this module is
+  // not ready yet (slow first load), and that event would be lost. Its payload stays on window, so pick it up.
+  // A duplicate of the same error is dropped by addError.
+  if (window.__bini_ssr_error__ && typeof window.__bini_ssr_error__ === 'object') {
+    ingestReported(window.__bini_ssr_error__, true);
   }
 
   // ── Ready signal ──
@@ -2444,29 +2680,45 @@ function errorOverlayPlugin(): Plugin {
 }
 
 // ─── SSR error bridge ──────────────────────────────────────────────────────
+// Server render failures reach the overlay three ways:
+//   1. bini-router's dev middleware answers with an SPA shell plus an inline bridge script (handled in the overlay).
+//   2. Vite's own error page (next(err)) is intercepted here and rewritten into the same shell + bridge.
+//   3. The bridge payload stays on window.__bini_ssr_error__, so the overlay can pick it up if it loaded late.
 
 const VITE_ERROR_PAGE_MARKERS = [
+  'new ErrorOverlay(',
   'vite-error-overlay',
   '__vite_error__',
   'vite:error',
   'data-vite-dev-id="__vite_error',
 ];
 
-function isHtmlNavigation(req: IncomingMessage): boolean {
+const DEFAULT_TEMPLATE = '<!doctype html><html><head></head><body><div id="root"></div></body></html>';
+
+function isHtmlNavigation(req: IncomingMessage, apiBase: string): boolean {
   const accept = String(req.headers.accept ?? '');
   if (!accept.includes('text/html')) return false;
   const method = req.method ?? 'GET';
   if (method !== 'GET' && method !== 'HEAD') return false;
-  const url = req.url ?? '';
-  const pathname = url.split('?')[0] ?? '';
-  return !(
+
+  let pathname = (req.url ?? '').split('?')[0] ?? '';
+  if (apiBase && (pathname === apiBase || pathname.startsWith(`${apiBase}/`))) pathname = pathname.slice(apiBase.length) || '/';
+
+  if (
     pathname.startsWith('/@') ||
     pathname.startsWith('/src/') ||
     pathname.startsWith('/node_modules/') ||
+    pathname === '/api' ||
     pathname.startsWith('/api/') ||
-    pathname.startsWith('/__') ||
-    /\.[a-z0-9]+$/i.test(pathname)
-  );
+    pathname.startsWith('/__')
+  ) {
+    return false;
+  }
+
+  // Only a known asset extension makes a dotted path a file; /docs/v1.2 is still a page route.
+  const last = pathname.split('/').pop() ?? '';
+  const dot = last.lastIndexOf('.');
+  return !(dot > 0 && ASSET_EXTS.has(last.slice(dot).toLowerCase()));
 }
 
 function isViteErrorPage(body: string): boolean {
@@ -2501,6 +2753,30 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&amp;/g, '&');
 }
 
+/** The `{ ... }` object literal starting at `start`, found by balancing braces outside of string literals. */
+function extractBalancedObject(source: string, start: number): string | null {
+  if (start < 0 || source[start] !== '{') return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
 function extractSsrError(body: string): SsrErrorPayload {
   let message = '';
   let stack = '';
@@ -2511,8 +2787,29 @@ function extractSsrError(body: string): SsrErrorPayload {
   const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(body);
   if (titleMatch) message = decodeHtmlEntities((titleMatch[1] ?? '').trim());
 
+  // Vite's error page: `new ErrorOverlay({ message, stack, id, frame, plugin, loc })`.
+  const overlayIdx = body.indexOf('new ErrorOverlay(');
+  if (overlayIdx !== -1) {
+    const literal = extractBalancedObject(body, body.indexOf('{', overlayIdx));
+    if (literal) {
+      try {
+        const parsed = JSON.parse(literal);
+        if (typeof parsed.message === 'string' && parsed.message) message = parsed.message;
+        if (typeof parsed.stack === 'string') stack = parsed.stack;
+        if (typeof parsed.loc?.file === 'string' && parsed.loc.file) file = parsed.loc.file;
+        else if (typeof parsed.id === 'string') file = parsed.id;
+        if (typeof parsed.loc?.line === 'number') {
+          line = parsed.loc.line;
+          column = typeof parsed.loc.column === 'number' ? parsed.loc.column : null;
+        }
+      } catch {
+        /* fall through to the other formats */
+      }
+    }
+  }
+
   const jsonMatch = /window\.__vite_error__\s*=\s*(\{[\s\S]*?\});?\s*(?:<\/script>|$)/.exec(body);
-  if (jsonMatch) {
+  if (jsonMatch && !stack) {
     try {
       const parsed = JSON.parse(jsonMatch[1] ?? '{}');
       if (typeof parsed.message === 'string' && parsed.message) message = parsed.message;
@@ -2602,6 +2899,7 @@ function renderSsrFallbackPage(indexHtml: string, payload: SsrErrorPayload): str
 
 function ssrOverlayPlugin(): Plugin {
   let projectRoot = '';
+  let apiBase = '';
 
   return {
     name: 'bini-overlay:ssr',
@@ -2610,24 +2908,26 @@ function ssrOverlayPlugin(): Plugin {
 
     configResolved(config) {
       projectRoot = config.root || process.cwd();
+      apiBase = apiBaseOf(config);
     },
 
     configureServer(server) {
       const indexPath = path.join(projectRoot, 'index.html');
-      let cachedTemplate: string | null = null;
+
+      // Re-read when index.html changes (the same modified-time check the router uses).
+      let cached: { mtimeMs: number; text: string } | null = null;
       const readTemplate = (): string => {
-        if (cachedTemplate === null) {
-          try {
-            cachedTemplate = fs.readFileSync(indexPath, 'utf8');
-          } catch {
-            cachedTemplate = '<!doctype html><html><head></head><body><div id="root"></div></body></html>';
-          }
+        try {
+          const mtimeMs = fs.statSync(indexPath).mtimeMs;
+          if (!cached || cached.mtimeMs !== mtimeMs) cached = { mtimeMs, text: fs.readFileSync(indexPath, 'utf8') };
+          return cached.text;
+        } catch {
+          return DEFAULT_TEMPLATE;
         }
-        return cachedTemplate;
       };
 
       server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
-        if (!isHtmlNavigation(req)) return next();
+        if (!isHtmlNavigation(req, apiBase)) return next();
 
         const originalEnd = res.end.bind(res) as ServerResponse['end'];
         let intercepted = false;
