@@ -53,6 +53,8 @@ Install it as a development dependency:
 npm install bini-overlay --save-dev
 ```
 
+`bini-overlay` is **ESM only**. Use `import { biniOverlay } from 'bini-overlay'`; `require('bini-overlay')` is not supported.
+
 The plugin uses Vite's environment API (`server.environments.client`) and loads several other packages from your project when it needs them. See [Packages the plugin loads](#packages-the-plugin-loads) for what each one is used for and what happens when it is missing.
 
 ---
@@ -194,9 +196,8 @@ The header chip is derived from the error. Rules are checked in this order, and 
 - Read from disk through `/__bini_code_context`: **five lines**, two before and two after the failing line.
 - The failing line is marked with `>` in the gutter and a red row highlight. When a column is known, a `^` caret line is drawn beneath it.
 - Highlighting is attempted in this order:
-  1. **The dev server**, using the project's own `shiki` (when it can be loaded). Each line is highlighted on its own, with the language chosen from the file extension and the theme set to `dark-plus` or `light-plus`.
-  2. **The browser**, importing Shiki from `https://esm.sh/shiki@1`. The language is `tsx` for `.tsx`, `typescript` for `.ts`, `jsx` for `.jsx`, and `javascript` otherwise.
-  3. **Plain text**, when neither is available.
+  1. **The dev server**, using `shiki` (a dependency of `bini-overlay`; a copy installed in your project is used first). Each line is highlighted on its own, with the language chosen from the file extension (`tsx`, `typescript`, `jsx`, otherwise `javascript`) and the theme set to `dark-plus` or `light-plus`.
+  2. **Plain text**, if `shiki` cannot be loaded.
 - `.tsx` / `.jsx` files show the React icon, `.ts` the TypeScript icon, and `.js` the JavaScript icon. Other extensions (such as `.mjs`) show no icon.
 
 The plain-text form of a frame (as written by the copy button) looks like this:
@@ -421,12 +422,12 @@ The plugin resolves these packages from your project root first (so they work un
 | [`bini-router`](https://www.npmjs.com/package/bini-router) | Route type and Route Info. Needs `generateRouteManifest` and `matchManifestRoute`. Loading starts when the dev server starts | The route endpoints respond `500` and the badge keeps its default route label |
 | `launch-editor` | Open in editor | `/__bini_open_editor` responds `503` with the hint `Run: npm i launch-editor` |
 | `@jridgewell/trace-mapping` | Mapping stack frames to original sources (loaded on first lookup) | `/__bini_sourcemap` responds `503` and frames keep their raw positions |
-| `shiki` | Server-side syntax highlighting of the code frame | The browser falls back to Shiki from `esm.sh`, then plain text |
+| `shiki` | Server-side syntax highlighting of the code frame | Plain text |
 | `@fontsource-variable/inter`, `@fontsource-variable/geist` | Overlay fonts, served locally | The overlay uses a system font stack |
 
 The plugin also imports `simple-icons` (for the React, TypeScript, and JavaScript file icons) and the type definitions of `vite` and `bini-router`.
 
-**Network access:** syntax highlighting falls back to loading Shiki from `esm.sh` when the project's own `shiki` is not available. Fonts are served locally and do not need network access. Without either source the overlay still works with plain-text code frames.
+**Network access:** none. Highlighting and fonts are served locally from the dev server. If `shiki` cannot be loaded the overlay still works with plain-text code frames.
 
 ---
 
@@ -440,7 +441,7 @@ The plugin also imports `simple-icons` (for the React, TypeScript, and JavaScrip
 
 ### Code frames have no colours
 
-Install `shiki` in your project for highlighting from the dev server. Otherwise the browser tries to load Shiki from `esm.sh`; if that cannot be reached, frames render as plain text.
+`shiki` ships with `bini-overlay`, so highlighting needs no extra install. If it cannot be loaded, frames render as plain text.
 
 ### Route type or Route Info doesn't work
 

@@ -241,7 +241,14 @@ const isInside = (root: string, file: string): boolean =>
 /** Resolve a file reference from the browser (fs path, URL or root-relative path) inside the project root. */
 function resolveProjectFile(root: string, input: string): string | null {
   const cleaned = input.replace(/^vite:/, '').replace(/\0/g, '').replace(/\?.*$/, '');
-  const pathname = /^https?:\/\//.test(cleaned) ? new URL(cleaned).pathname : cleaned;
+  let pathname = cleaned;
+  if (/^https?:\/\//.test(cleaned)) {
+    try {
+      pathname = decodeURIComponent(new URL(cleaned).pathname).replace(/\0/g, '');
+    } catch {
+      return null;
+    }
+  }
   const candidates = path.isAbsolute(pathname)
     ? [pathname, path.join(root, pathname)]
     : [path.join(root, pathname)];
@@ -425,8 +432,8 @@ function readLines(file: string): string[] {
   return lines;
 }
 
-// Syntax highlighting runs in the dev server with the project's own `shiki` (optional), so it works offline and
-// needs no browser-side bundling. Without it the browser falls back to a CDN copy, then to plain text.
+// Syntax highlighting runs in the dev server with `shiki` (a dependency of bini-overlay; a copy installed in the project
+// takes priority), so it works offline and needs no browser-side bundling. Without it the code frame is plain text.
 interface ShikiLike {
   codeToHtml(code: string, options: { lang: string; theme: string }): Promise<string>;
 }
@@ -1134,7 +1141,14 @@ function badgeScript(apiBase: string): string {
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || 'null');
     if (saved && typeof saved === 'object') {
-      for (const key of Object.keys(prefs)) if (saved[key]) prefs[key] = saved[key];
+      const OPTIONS = { theme: ['system', 'light', 'dark'], position: Object.keys(POSITIONS), size: Object.keys(SIZES) };
+      for (const key of Object.keys(prefs)) {
+        const value = saved[key];
+        if (typeof value !== 'string' || !value) continue;
+        // Ignore stale or hand-edited values that the UI cannot represent.
+        if (OPTIONS[key] && OPTIONS[key].indexOf(value) === -1) continue;
+        prefs[key] = value;
+      }
     }
   } catch (_e) {}
   const savePrefs = () => {
@@ -1219,7 +1233,13 @@ function badgeScript(apiBase: string): string {
   // ── Shortcut ──
   const parseShortcut = (text) => {
     const result = { alt: false, ctrl: false, meta: false, shift: false, key: null };
-    for (const part of String(text || '').split('+').map((p) => p.trim())) {
+    let rest = String(text || '').trim();
+    // A trailing "+" is the plus key itself ("Ctrl++"), not a separator.
+    if (rest === '+' || /\+\+$/.test(rest)) {
+      result.key = '+';
+      rest = rest.slice(0, -1);
+    }
+    for (const part of rest.split('+').map((p) => p.trim()).filter(Boolean)) {
       const lower = part.toLowerCase();
       if (lower === 'alt') result.alt = true;
       else if (lower === 'ctrl' || lower === 'control') result.ctrl = true;
@@ -1229,13 +1249,32 @@ function badgeScript(apiBase: string): string {
     }
     return result;
   };
+
+  // Normalized key name used for both recording and matching, or null when the event has no usable key.
+  // Browser autofill, password managers and some extensions dispatch keydown events without a "key"
+  // property, so it must not be assumed to be a string.
+  const keyName = (event) => {
+    const k = event && event.key;
+    if (typeof k !== 'string' || !k) return null;
+    if (k === ' ') return 'SPACE';
+    // On macOS, Option+letter produces a symbol (Alt+B gives a non-ASCII character) or a dead key,
+    // so fall back to the physical key.
+    if (event.altKey && typeof event.code === 'string' && (k === 'Dead' || (k.length === 1 && /[^\x20-\x7E]/.test(k)))) {
+      const physical = /^(?:Key|Digit)([A-Z0-9])$/.exec(event.code);
+      if (physical) return physical[1];
+    }
+    return k.toUpperCase();
+  };
+
   const matchesShortcut = (event, shortcut) => {
+    const name = keyName(event);
+    if (!name) return false;
     const s = parseShortcut(shortcut);
-    return !!s.key && event.key.toUpperCase() === s.key && event.altKey === s.alt &&
+    return !!s.key && name === s.key && event.altKey === s.alt &&
       event.ctrlKey === s.ctrl && event.metaKey === s.meta && event.shiftKey === s.shift;
   };
   document.addEventListener('keydown', (event) => {
-    if (!matchesShortcut(event, prefs.shortcut)) return;
+    if (event.repeat || !matchesShortcut(event, prefs.shortcut)) return;
     event.preventDefault();
     setHidden(!hidden);
   }, true);
@@ -1386,15 +1425,18 @@ function badgeScript(apiBase: string): string {
   function recordKey(event) {
     event.preventDefault();
     event.stopPropagation();
+    if (typeof event.key !== 'string') return;
     if (event.key === 'Escape') return stopRecording();
     if (['Alt', 'Control', 'Meta', 'Shift'].includes(event.key)) return;
+    const name = keyName(event);
+    if (!name || name === 'DEAD' || name === 'UNIDENTIFIED') return;
 
     const parts = [];
     if (event.altKey) parts.push('Alt');
     if (event.ctrlKey) parts.push('Ctrl');
     if (event.metaKey) parts.push('Meta');
     if (event.shiftKey) parts.push('Shift');
-    parts.push(event.key === ' ' ? 'Space' : event.key.length === 1 ? event.key.toUpperCase() : event.key);
+    parts.push(name === 'SPACE' ? 'Space' : name.length === 1 ? name : event.key);
     prefs.shortcut = parts.join('+');
     savePrefs();
     stopRecording();
@@ -1988,8 +2030,6 @@ function overlayScript(apiBase: string): string {
   let errors = [];
   let currentIndex = 0;
   let overlayRoot = null;
-  let shiki = null;
-  let shikiLoad = null;
   let serverHighlight = true;
   let fwOpen = {};
   const feedback = {};
@@ -2120,7 +2160,7 @@ function overlayScript(apiBase: string): string {
       : frame;
   }));
 
-  /** Source lines around an error. With a theme, the dev server also returns per-line highlighted HTML (when shiki is installed). */
+  /** Source lines around an error. With a theme, the dev server also returns per-line highlighted HTML (when shiki can be loaded). */
   async function fetchCodeContext(file, line, theme) {
     try {
       const res = await fetch(API_BASE + '/__bini_code_context?file=' + encodeURIComponent(file) + '&line=' + line +
@@ -2134,35 +2174,18 @@ function overlayScript(apiBase: string): string {
   }
 
   // ── Syntax highlighting ──
-  // 1. shiki in the dev server (offline, no browser bundling)  2. shiki from a CDN  3. plain text
-  function loadShiki() {
-    if (!shikiLoad) {
-      shikiLoad = import(/* @vite-ignore */ 'https://esm.sh/shiki@1')
-        .then((mod) => { if (mod && typeof mod.codeToHtml === 'function') shiki = mod; return shiki; })
-        .catch(() => null);
-    }
-    return shikiLoad;
-  }
-
+  // Highlighting happens in the dev server with shiki (a dependency of bini-overlay), so it works offline and
+  // nothing is loaded from the network. If it is unavailable the code frame renders as plain text.
   async function prepareHighlights(err) {
-    if (!err.codeLines || !err.codeLines.length) return;
-    const theme = shikiTheme();
+    if (!serverHighlight || !err.codeLines || !err.codeLines.length || !err.file || !err.line) return;
 
-    if (serverHighlight && err.file && err.line) {
-      const context = await fetchCodeContext(err.file, err.line, theme);
-      if (context.html) {
-        if (context.html.length === err.codeLines.length) err.highlightedLines = context.html;
-        return;
-      }
-      // The server answered without highlighted HTML: shiki is not installed in the project.
-      if (context.ok) serverHighlight = false;
+    const context = await fetchCodeContext(err.file, err.line, shikiTheme());
+    if (context.html) {
+      if (context.html.length === err.codeLines.length) err.highlightedLines = context.html;
+      return;
     }
-
-    await loadShiki();
-    if (!shiki) return;
-    const lang = err.fileLang || 'javascript';
-    err.highlightedLines = await Promise.all(err.codeLines.map((line) =>
-      shiki.codeToHtml(parseCodeLine(line).code, { lang, theme }).catch(() => null)));
+    // The server answered without highlighted HTML: shiki could not be loaded. Stop asking.
+    if (context.ok) serverHighlight = false;
   }
 
   // ── Rendering ──
@@ -2508,6 +2531,12 @@ function overlayScript(apiBase: string): string {
     addError(err);
   }
 
+  // Errors that are not the app's fault: the harmless ResizeObserver notification and browser extensions.
+  const EXTENSION_URL = /(?:chrome|moz|safari|safari-web|ms-browser)-extension:\/\//;
+  const isBrowserNoise = (message, file, stack) =>
+    /ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)/.test(message || '') ||
+    EXTENSION_URL.test(file || '') || EXTENSION_URL.test(stack || '');
+
   const fileFromMessage = (message) => {
     const moduleMatch = /module ['"]([^'"]+)['"]/.exec(message || '');
     return moduleMatch ? { file: moduleMatch[1], line: 1 } : { file: '', line: null };
@@ -2538,6 +2567,7 @@ function overlayScript(apiBase: string): string {
   });
 
   window.addEventListener('error', (event) => {
+    if (isBrowserNoise(event.message, event.filename, event.error && event.error.stack)) return;
     event.preventDefault();
     const stack = (event.error && event.error.stack) || '';
     const hint = event.filename ? { file: '', line: null } : fileFromMessage(event.message);
@@ -2552,10 +2582,11 @@ function overlayScript(apiBase: string): string {
   });
 
   window.addEventListener('unhandledrejection', (event) => {
-    event.preventDefault();
     const reason = event.reason;
     const stack = (reason && reason.stack) || '';
     const message = (reason && reason.message) || String(reason);
+    if (isBrowserNoise(message, '', stack)) return;
+    event.preventDefault();
     const hint = fileFromMessage(message);
     ingest({
       name: (reason && reason.name) || 'Unhandled Rejection',

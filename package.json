@@ -1,16 +1,14 @@
 {
   "name": "bini-overlay",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Error overlay and animated loading badge for Bini.js",
   "type": "module",
-  "main": "dist/index.cjs",
-  "module": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "default": "./dist/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -26,7 +24,7 @@
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
-    "clean": "rm -rf dist",
+    "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\"",
     "pack": "npm run build && npm pack",
     "release": "npm run build && npm publish"
   },
@@ -58,25 +56,27 @@
   },
   "homepage": "https://bini.js.org",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "dependencies": {
-    "@fontsource-variable/geist": "^5.3.0",
-    "@fontsource-variable/inter": "^5.3.0",
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/inter": "^5.3.1",
     "@jridgewell/trace-mapping": "^0.3.25",
     "launch-editor": "^2.14.2",
-    "simple-icons": "^16.34.0"
+    "shiki": "^4.6.1",
+    "simple-icons": "^16.40.0"
   },
   "peerDependencies": {
     "vite": ">=8.0.0",
     "bini-router": ">=3.0.0"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/node": "^26.6.12",
+    "@typescript/native": "npm:typescript@^7.0.2",
     "bini-router": "3.0.0",
-    "tsup": "^8.5.1",
-    "typescript": "^5.7.0",
-    "vite": "^8.0.0"
+    "tsup": "^9.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vite": "^8.4.2"
   },
   "publishConfig": {
     "access": "public"
