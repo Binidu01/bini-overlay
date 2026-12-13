@@ -448,6 +448,9 @@ const LANG_BY_EXT: Record<string, string> = {
   js: 'javascript', mjs: 'javascript', cjs: 'javascript', json: 'json', css: 'css', html: 'html', mdx: 'mdx', md: 'markdown',
 };
 
+/** Languages primed at startup (the ones `langOf` returns for source files). */
+const WARM_LANGS = ['tsx', 'typescript', 'jsx', 'javascript'];
+
 const langOf = (file: string): string => LANG_BY_EXT[path.extname(file).slice(1).toLowerCase()] ?? 'javascript';
 
 function loadShiki(root: string): Promise<ShikiLike | null> {
@@ -477,6 +480,14 @@ async function highlightLine(shiki: ShikiLike, code: string, lang: string, theme
 }
 
 function registerCodeContext(server: ViteDevServer, root: string): void {
+  // Load shiki and prime its themes and grammars now, so the first error does not wait for them.
+  void loadShiki(root).then((shiki) => {
+    if (!shiki) return;
+    for (const theme of HIGHLIGHT_THEMES) {
+      for (const lang of WARM_LANGS) void highlightLine(shiki, 'const a = 1', lang, theme);
+    }
+  });
+
   useEndpoint(server, '/__bini_code_context', async (_req, res, url) => {
     const file = url.searchParams.get('file');
     const line = Number.parseInt(url.searchParams.get('line') ?? '', 10);
@@ -2220,8 +2231,9 @@ function overlayScript(apiBase: string): string {
 
   function renderFrame(frame, isFramework) {
     const fn = escapeHtml(frame.fn || '<anonymous>');
-    const column = frame.originalColumn || frame.column || '0';
-    const location = escapeHtml(frame.file || 'unknown') + ' (' + escapeHtml(frame.line || '0') + ':' + escapeHtml(column) + ')';
+    const column = frame.originalColumn || frame.column;
+    const location = escapeHtml(frame.file || 'unknown') + ' (' + escapeHtml(frame.line || '0') +
+      (Number(column) > 0 ? ':' + escapeHtml(column) : '') + ')';
     const inner = '<span class="bini-frame-fn">' + fn + '</span><span class="bini-frame-loc">' + location + '</span>';
     return isFramework
       ? '<div class="bini-frame bini-frame-fw">' + inner + '</div>'
@@ -2232,7 +2244,7 @@ function overlayScript(apiBase: string): string {
   function renderCodeFrame(err) {
     const lines = err.codeLines;
     const file = err.file ? shortenPath(err.file) : '';
-    const position = err.line ? ' (' + err.line + ':' + (err.column || 0) + ')' : '';
+    const position = err.line ? ' (' + err.line + (err.column > 0 ? ':' + err.column : '') + ')' : '';
     const digits = Math.max(1, ...lines.map((line) => parseCodeLine(line).num.length));
     const numStyle = ' style="min-width:calc(' + digits + 'ch + 10px);"';
 
@@ -2349,7 +2361,13 @@ function overlayScript(apiBase: string): string {
     document.getElementById('__bini_close').classList.toggle('bini-hidden', isPageDestroyed());
   }
   const hide = () => { if (overlayRoot) overlayRoot.style.display = 'none'; };
-  window.__bini_show_overlay = show;
+  // The theme can change while the panel is closed (onThemeChange only re-renders a visible panel), so
+  // re-render on reopen when the code frame was highlighted for a different theme.
+  window.__bini_show_overlay = () => {
+    const err = errors[currentIndex];
+    if (err && err.codeLines && err.codeLines.length && err.highlightTheme !== shikiTheme()) render();
+    else show();
+  };
 
   function applyFeedback() {
     const err = errors[currentIndex];
@@ -2403,7 +2421,7 @@ function overlayScript(apiBase: string): string {
     const parts = splitMessage(err.originalMessage || err.message);
     const lines = [parts.headline].concat(parts.details).filter(Boolean);
     if (err.file) {
-      const location = 'at (' + shortenPath(err.file) + (err.line ? ':' + err.line + ':' + (err.column || 0) : '') + ')';
+      const location = 'at (' + shortenPath(err.file) + (err.line ? ':' + err.line + (err.column > 0 ? ':' + err.column : '') : '') + ')';
       if (lines.length) lines.push('', location); else lines.push(location);
     }
 
@@ -2516,7 +2534,19 @@ function overlayScript(apiBase: string): string {
     }
 
     if (err.file) err.fileLang = langFromFile(err.file);
-    if (err.file && err.line) err.codeLines = (await fetchCodeContext(err.file, err.line, null)).lines;
+    if (err.file && err.line) {
+      // One request returns the lines and, when shiki is available, their highlighted HTML, so the code
+      // frame is coloured on first paint instead of being upgraded after a second round trip.
+      const theme = shikiTheme();
+      const context = await fetchCodeContext(err.file, err.line, serverHighlight ? theme : null);
+      err.codeLines = context.lines;
+      if (context.html && context.html.length === context.lines.length) {
+        err.highlightedLines = context.html;
+        err.highlightTheme = theme;
+      } else if (context.ok && serverHighlight && !context.html) {
+        serverHighlight = false;
+      }
+    }
 
     // Map the stack back to original sources before showing it (server stacks are already source-mapped).
     const parsed = parseStack(stack);
@@ -2613,7 +2643,8 @@ function overlayScript(apiBase: string): string {
         id: e.id || e.file || '',
         file: (e.loc && e.loc.file) || e.id || e.file || '',
         line: (e.loc && e.loc.line) || null,
-        column: (e.loc && e.loc.column) || null,
+        // Vite/Rollup report 0-based columns; the overlay works with 1-based ones.
+        column: e.loc && typeof e.loc.column === 'number' ? e.loc.column + 1 : null,
         plugin: e.plugin || null,
       };
       if (!err.line) {
@@ -2621,6 +2652,7 @@ function overlayScript(apiBase: string): string {
         if (match) {
           err.file = err.file || match[1];
           err.line = parseInt(match[2], 10);
+          err.column = err.column || parseInt(match[3], 10) || null;
         }
       }
       ingest(err, e.stack, false, false);
@@ -2831,7 +2863,7 @@ function extractSsrError(body: string): SsrErrorPayload {
         else if (typeof parsed.id === 'string') file = parsed.id;
         if (typeof parsed.loc?.line === 'number') {
           line = parsed.loc.line;
-          column = typeof parsed.loc.column === 'number' ? parsed.loc.column : null;
+          column = typeof parsed.loc.column === 'number' ? parsed.loc.column + 1 : null; // 0-based in Vite, 1-based here
         }
       } catch {
         /* fall through to the other formats */
@@ -2848,7 +2880,7 @@ function extractSsrError(body: string): SsrErrorPayload {
       if (typeof parsed.id === 'string') file = parsed.id;
       if (parsed.loc && typeof parsed.loc.line === 'number') {
         line = parsed.loc.line;
-        column = typeof parsed.loc.column === 'number' ? parsed.loc.column : null;
+        column = typeof parsed.loc.column === 'number' ? parsed.loc.column + 1 : null; // 0-based in Vite, 1-based here
       }
     } catch {
       /* ignore */

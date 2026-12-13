@@ -53,7 +53,7 @@ Install it as a development dependency:
 npm install bini-overlay --save-dev
 ```
 
-`bini-overlay` is **ESM only**. Use `import { biniOverlay } from 'bini-overlay'`; `require('bini-overlay')` is not supported.
+`bini-overlay` is **ESM only**. Use `import { biniOverlay } from 'bini-overlay'`; `require('bini-overlay')` is not supported. It needs **Node.js 20 or newer** and **Vite 8 or newer**.
 
 The plugin uses Vite's environment API (`server.environments.client`) and loads several other packages from your project when it needs them. See [Packages the plugin loads](#packages-the-plugin-loads) for what each one is used for and what happens when it is missing.
 
@@ -98,7 +98,7 @@ Notes:
 
 - The route directory is fixed to `src/app`, resolved against the Vite project root (`config.root`). It is not configurable.
 - The Vite `base` is picked up automatically for the script, font, and endpoint URLs and when matching routes. A relative base such as `./` is treated as the root, and an absolute URL base uses its pathname.
-- The code-frame theme follows the overlay theme preference: Shiki's `dark-plus` in dark mode and `light-plus` in light mode.
+- The code-frame theme follows the overlay theme preference: Shiki's `dark-plus` in dark mode and `light-plus` in light mode. Changing the theme re-highlights an open error panel, and a panel reopened after a theme change uses the new theme.
 - If you set `server.hmr` to `false` yourself, the plugin leaves your config alone. Otherwise it sets `server.hmr.overlay` to `false`.
 - The source file exports `biniOverlay` and the `BiniOverlayOptions` type.
 
@@ -153,6 +153,9 @@ Shows the current URL path and the matched route as a tree:
 - Preferences (`theme`, `position`, `size`, `shortcut`) are stored in `localStorage` under `bini-overlay:prefs`.
 - The session-hide flag is stored in `sessionStorage` under `bini-overlay:hide-session`.
 - The shortcut **toggles** the badge's visibility (and updates the session-hide flag). Pressing a modifier on its own while recording is ignored; recording ends when you press a non-modifier key.
+- Held-down keys (auto-repeat) do not re-trigger the shortcut, and key events with no `key` value (some browser autofill and password-manager events) are ignored instead of throwing.
+- On macOS, `Option+<letter>` types a symbol or a dead key, so the physical key is used for those combinations. `Alt+B` therefore works on a Mac too.
+- Stored preferences are validated on load; an unknown theme, position, or size falls back to its default.
 - The theme preference also drives the error panel (which reads the same `localStorage` entry) and is broadcast through the `__bini_theme__` window event.
 - Hiding affects only the badge and its menus. The error panel still opens when an error occurs.
 
@@ -170,7 +173,7 @@ The error script is injected at the start of `<head>` and creates the panel lazi
 | **Top tab (right)** | Static `Bini.js Rolldown` label |
 | **Header** | Error type chip, copy button, and close button |
 | **Message** | Cleaned headline in red, with any extra message lines below it |
-| **Code Frame** | File icon, `file (line:column)`, open-in-editor button (only when the file is known), and the source lines |
+| **Code Frame** | File icon, `file (line:column)` (the `:column` part is omitted when no column is known), open-in-editor button (only when the file is known), and the source lines |
 | **Call Stack** | Application frames, plus a toggle for ignore-listed framework frames |
 | **Component Stack** | React component hierarchy, when provided with the error |
 | **Footer** | "Was this helpful?" thumbs up / down (kept in memory only, per error, and not sent anywhere) |
@@ -194,9 +197,10 @@ The header chip is derived from the error. Rules are checked in this order, and 
 ### Code frame
 
 - Read from disk through `/__bini_code_context`: **five lines**, two before and two after the failing line.
-- The failing line is marked with `>` in the gutter and a red row highlight. When a column is known, a `^` caret line is drawn beneath it.
+- The failing line is marked with `>` in the gutter and a red row highlight. When a column is known, a `^` caret line is drawn beneath it. A missing column is never shown as `:0`.
+- **Columns are 1-based**, like your editor and browser stack traces. Vite and Rollup report 0-based columns, so the overlay adds 1 to the `loc.column` of `vite:error` events and of Vite's SSR error page. The caret and the `:column` shown in the header therefore match the column your editor shows.
 - Highlighting is attempted in this order:
-  1. **The dev server**, using `shiki` (a dependency of `bini-overlay`; a copy installed in your project is used first). Each line is highlighted on its own, with the language chosen from the file extension (`tsx`, `typescript`, `jsx`, otherwise `javascript`) and the theme set to `dark-plus` or `light-plus`.
+  1. **The dev server**, using `shiki` (a dependency of `bini-overlay`; a copy installed in your project is used first). Each line is highlighted on its own, with the language chosen from the file extension (`tsx`, `typescript`, `jsx`, otherwise `javascript`) and the theme set to `dark-plus` or `light-plus`. The colours arrive together with the code lines, so the frame opens already highlighted, and `shiki` is warmed up when the dev server starts so the first error is not slower than later ones.
   2. **Plain text**, if `shiki` cannot be loaded.
 - `.tsx` / `.jsx` files show the React icon, `.ts` the TypeScript icon, and `.js` the JavaScript icon. Other extensions (such as `.mjs`) show no icon.
 
@@ -253,6 +257,7 @@ Errors are captured from:
 
 Processing rules:
 
+- **Browser noise is ignored:** the harmless `ResizeObserver loop` notifications and errors that come from browser extensions (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`, and similar) are not shown, and the overlay does not call `preventDefault()` for them.
 - **De-duplication:** two errors with the same file (or id), line, and first 100 characters of message count as one. A duplicate is ignored and does not move the panel selection.
 - **Prioritisation:** errors are sorted by rank. Rank 0: messages containing `PARSE_ERROR` or `Expected`. Rank 1: `Transform failed`. Rank 2: other "real" errors, meaning messages containing `Unexpected token`, `SyntaxError`, `TypeError`, or `ReferenceError`, errors from the `vite:oxc` plugin, and runtime-type errors. Rank 3: everything else. A newly added error resets the panel to the first error.
 - **Cascade filtering:** `Failed to fetch dynamically imported module`, `Failed to resolve import`, `Failed to load module`, `Loading chunk`, and `ChunkLoadError` are dropped while a real error exists, and are removed when a real error arrives.
@@ -292,7 +297,7 @@ When a page request fails on the dev server, Vite answers with its own HTML erro
 
 What it does:
 
-1. Extracts the message, stack, file, line, and column from Vite's page (the `ErrorOverlay` data, the `window.__vite_error__` data, the `<title>`, a `<pre>` block, or the first `file.ext:line:column` it finds). When nothing yields a message it uses `SSR render failed.`
+1. Extracts the message, stack, file, line, and column (converted from Vite's 0-based value to 1-based) from Vite's page (the `ErrorOverlay` data, the `window.__vite_error__` data, the `<title>`, a `<pre>` block, or the first `file.ext:line:column` it finds). When nothing yields a message it uses `SSR render failed.`
 2. Reads your project's `index.html` (re-read whenever its modification time changes; a minimal template is used if it cannot be read) and runs it through Vite's HTML transforms, so the overlay and badge scripts are included. If the transform fails, the untransformed template is used.
 3. Inserts an inline script and a hidden `<pre data-bini-ssr-error>` marker before `</head>`, and replaces `<div id="root">...</div>` with a short "Server render error" placeholder.
 4. Responds with status `500` and `Content-Type: text/html; charset=utf-8`.
@@ -333,7 +338,7 @@ The `detail` object accepts these fields:
 | `name` | `string` | Error name (default `Runtime Error`) |
 | `stack` | `string` | Stack trace, source-mapped when possible |
 | `componentStack` | `string` | Optional React component stack |
-| `file` / `line` / `column` | `string` / `number` / `number` | Optional. When `file` is omitted, a `module '…'` path in the message (line 1) is used, otherwise the first application frame of the stack. |
+| `file` / `line` / `column` | `string` / `number` / `number` | Optional. `column` is 1-based. When `file` is omitted, a `module '…'` path in the message (line 1) is used, otherwise the first application frame of the stack. |
 | `type` or `_type` | `string` | Defaults to `runtime`. Any `runtime` error is labelled `Runtime Error` unless it is an SSR error. |
 
 ---
@@ -365,7 +370,7 @@ The plugins register the following middleware on the Vite dev server. They exist
 
 | Endpoint | Query | Purpose |
 | --- | --- | --- |
-| `/__bini_code_context` | `file`, `line`, optional `theme` | Returns `{ lines }`: the failing line plus two lines either side, formatted `<marker><number>: <text>`, with the failing line's marker being `>>>`. When `theme` is `dark-plus` or `light-plus` and `shiki` can be loaded from the project, it also returns `html`, one highlighted HTML string per line. Files are cached by modification time (up to 64 entries). Responds `400` for a missing file or an invalid line and `404` when the file does not exist or is not inside the project root (both with `{ lines: [] }`). |
+| `/__bini_code_context` | `file`, `line`, optional `theme` | Returns `{ lines }`: the failing line plus two lines either side, formatted `<marker><number>: <text>`, with the failing line's marker being `>>>`. When `theme` is `dark-plus` or `light-plus` and `shiki` can be loaded from the project, it also returns `html`, one highlighted HTML string per line. Percent-encoded paths are decoded first. Files are cached by modification time (up to 64 entries). Responds `400` for a missing file or an invalid line and `404` when the file does not exist or is not inside the project root (both with `{ lines: [] }`). |
 | `/__bini_sourcemap` | `file`, `line`, `column` | Maps a transformed position back to the original source using the client module graph's source map. Returns `{ file, line, column }`. Responds `400` for a missing file or invalid line, and `404` / `503` when it cannot map (no source map, no mapping, or `@jridgewell/trace-mapping` unavailable). |
 | `/__bini_open_editor` | `file`, `line`, `column` | Opens a file in your editor via `launch-editor`. Responds `204` on success, `400` for a missing `file`, `404` if the file is missing or outside the project root, and `503` if `launch-editor` is not installed. |
 | `/__bini_route_match` | `path` | Returns `{ type, path, routePath }`, where `type` comes from `bini-router`'s `matchManifestRoute()` (the badge colors `static`, `dynamic`, and `not_found`). |
@@ -441,7 +446,7 @@ The plugin also imports `simple-icons` (for the React, TypeScript, and JavaScrip
 
 ### Code frames have no colours
 
-`shiki` ships with `bini-overlay`, so highlighting needs no extra install. If it cannot be loaded, frames render as plain text.
+`shiki` ships with `bini-overlay`, so highlighting needs no extra install and works offline. If it cannot be loaded, frames render as plain text. To check it, open `/__bini_code_context?file=src/main.tsx&line=1&theme=dark-plus` in the browser; the response should contain an `html` array.
 
 ### Route type or Route Info doesn't work
 
@@ -471,6 +476,10 @@ The endpoints reject cross-origin requests. If the dev server is behind a proxy 
 ### The badge is missing
 
 It may be hidden for the session. Press your shortcut (default `Alt+B`) to bring it back, or check that `disableBadge` isn't set.
+
+### The shortcut does nothing
+
+Open Preferences and record the shortcut again; another extension or the operating system may be using the same combination. Modifier-only shortcuts are not supported.
 
 ### The overlay stays open after I fix the error
 
